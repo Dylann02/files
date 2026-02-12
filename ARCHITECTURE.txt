@@ -1,0 +1,296 @@
+# Architecture du Système de Stockage Distribué
+## Vue d'ensemble de l'intégration
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        INTERFACE UTILISATEUR (Dylan)                        │
+│                        DistributedStorageUI.java                            │
+└─────────────────────────────────────────────────────────────────────────────┘
+                                       │
+                                       │ setMasterController()
+                                       ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                          MASTER CONTROLLER (Jonathan)                       │
+│                          MasterController Interface                         │
+│                                                                             │
+│  ┌────────────────────┐  ┌────────────────────┐  ┌────────────────────┐   │
+│  │   Gestion Slaves   │  │  Sharding Logic    │  │  Table d'Index     │   │
+│  │                    │  │                    │  │                    │   │
+│  │ • Liste IP/Port    │  │ • Diviser fichier  │  │ • Nom → Fragments  │   │
+│  │ • Heartbeat        │  │ • Distribuer       │  │ • Fragment → Slave │   │
+│  │ • État actif/inactif│ │ • Reconstruire     │  │ • Métadonnées      │   │
+│  └────────────────────┘  └────────────────────┘  └────────────────────┘   │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+                                       │
+                                       │ Socket/FTP
+                                       ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                            SLAVES NETWORK (Giovan)                          │
+│                                                                             │
+│  ┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐            │
+│  │   Slave 1       │  │   Slave 2       │  │   Slave 3       │  ...       │
+│  │ 192.168.1.10    │  │ 192.168.1.11    │  │ 192.168.1.12    │            │
+│  │                 │  │                 │  │                 │            │
+│  │ ┌─────────────┐ │  │ ┌─────────────┐ │  │ ┌─────────────┐ │            │
+│  │ │ServerSocket │ │  │ │ServerSocket │ │  │ │ServerSocket │ │            │
+│  │ │   Port 8080 │ │  │ │   Port 8080 │ │  │ │   Port 8080 │ │            │
+│  │ └─────────────┘ │  │ └─────────────┘ │  │ └─────────────┘ │            │
+│  │                 │  │                 │  │                 │            │
+│  │ ┌─────────────┐ │  │ ┌─────────────┐ │  │ ┌─────────────┐ │            │
+│  │ │  ./storage/ │ │  │ │  ./storage/ │ │  │ │  ./storage/ │ │            │
+│  │ │  Fragment1  │ │  │ │  Fragment2  │ │  │ │  Fragment3  │ │            │
+│  │ │  Fragment4  │ │  │ │  Fragment5  │ │  │ │  Fragment6  │ │            │
+│  │ └─────────────┘ │  │ └─────────────┘ │  │ └─────────────┘ │            │
+│  └─────────────────┘  └─────────────────┘  └─────────────────┘            │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+
+════════════════════════════════════════════════════════════════════════════════
+                          FLUX DE DONNÉES - UPLOAD
+════════════════════════════════════════════════════════════════════════════════
+
+    USER                UI                MASTER             SLAVE 1/2/3
+     │                  │                   │                     │
+     │  Select File     │                   │                     │
+     ├─────────────────>│                   │                     │
+     │                  │                   │                     │
+     │                  │ distributeFile()  │                     │
+     │                  ├──────────────────>│                     │
+     │                  │                   │                     │
+     │                  │                   │ 1. Sharding         │
+     │                  │                   │ file → fragments    │
+     │                  │                   │                     │
+     │                  │                   │  Send Fragment 1    │
+     │                  │                   ├────────────────────>│
+     │                  │                   │                     │
+     │                  │ updateProgress()  │                     │
+     │                  │<──────────────────┤                     │
+     │  Progress Bar    │                   │                     │
+     │<─────────────────┤                   │                     │
+     │                  │                   │  Send Fragment 2    │
+     │                  │                   ├────────────────────>│
+     │                  │                   │                     │
+     │                  │                   │  Send Fragment 3    │
+     │                  │                   ├────────────────────>│
+     │                  │                   │                     │
+     │                  │                   │ 2. Update Index     │
+     │                  │                   │ file.txt →          │
+     │                  │                   │   {Frag1: Slave1,   │
+     │                  │                   │    Frag2: Slave2,   │
+     │                  │                   │    Frag3: Slave3}   │
+     │                  │                   │                     │
+     │                  │ onComplete()      │                     │
+     │                  │<──────────────────┤                     │
+     │  "Upload Done"   │                   │                     │
+     │<─────────────────┤                   │                     │
+     │                  │                   │                     │
+
+
+════════════════════════════════════════════════════════════════════════════════
+                         FLUX DE DONNÉES - DOWNLOAD
+════════════════════════════════════════════════════════════════════════════════
+
+    USER                UI                MASTER             SLAVE 1/2/3
+     │                  │                   │                     │
+     │ Request File     │                   │                     │
+     ├─────────────────>│                   │                     │
+     │                  │                   │                     │
+     │                  │ reconstructFile() │                     │
+     │                  ├──────────────────>│                     │
+     │                  │                   │                     │
+     │                  │                   │ 1. Lookup Index     │
+     │                  │                   │ file.txt →          │
+     │                  │                   │   {Slave1, 2, 3}    │
+     │                  │                   │                     │
+     │                  │                   │  Request Fragment 1 │
+     │                  │                   │<────────────────────┤
+     │                  │                   │                     │
+     │                  │ updateProgress()  │                     │
+     │                  │<──────────────────┤                     │
+     │  Progress Bar    │                   │                     │
+     │<─────────────────┤                   │                     │
+     │                  │                   │  Request Fragment 2 │
+     │                  │                   │<────────────────────┤
+     │                  │                   │                     │
+     │                  │                   │  Request Fragment 3 │
+     │                  │                   │<────────────────────┤
+     │                  │                   │                     │
+     │                  │                   │ 2. Merge Fragments  │
+     │                  │                   │ Fragment1 +         │
+     │                  │                   │ Fragment2 +         │
+     │                  │                   │ Fragment3 =         │
+     │                  │                   │ Original File       │
+     │                  │                   │                     │
+     │                  │ onComplete()      │                     │
+     │                  │<──────────────────┤                     │
+     │  Save File       │                   │                     │
+     │<─────────────────┤                   │                     │
+     │                  │                   │                     │
+
+
+════════════════════════════════════════════════════════════════════════════════
+                       COMMUNICATION SLAVE → MASTER
+════════════════════════════════════════════════════════════════════════════════
+
+    SLAVE                                  MASTER
+     │                                       │
+     │  1. Heartbeat Signal                 │
+     │  "I am alive"                         │
+     │  IP: 192.168.1.10                     │
+     │  Port: 8080                           │
+     │  Capacity: 100 GB                     │
+     ├──────────────────────────────────────>│
+     │                                       │
+     │                                       │ Update Slave List
+     │                                       │ onSlaveConnected()
+     │                                       │
+     │  2. Fragment Storage Confirmation    │
+     │  "Fragment stored successfully"       │
+     ├──────────────────────────────────────>│
+     │                                       │
+     │                                       │ Update Index
+     │                                       │
+     │  3. Regular Heartbeats (every 30s)   │
+     ├──────────────────────────────────────>│
+     │                                       │
+     │                                       │ Keep alive status
+     │                                       │
+     │  4. Fragment Retrieval               │
+     │  "Sending Fragment X"                 │
+     │<──────────────────────────────────────┤
+     │                                       │
+     │  [Binary Data]                        │
+     ├──────────────────────────────────────>│
+     │                                       │
+
+
+════════════════════════════════════════════════════════════════════════════════
+                         STRUCTURE DES CLASSES
+════════════════════════════════════════════════════════════════════════════════
+
+┌──────────────────────────────────────────┐
+│      DistributedStorageUI                │  ← Dylan
+│  ────────────────────────────────────    │
+│  - mainPanel: JPanel                     │
+│  - tabbedPane: JTabbedPane               │
+│  - statusLabel: JLabel                   │
+│  - globalProgressBar: JProgressBar       │
+│  ────────────────────────────────────    │
+│  + updateStatus(message: String)         │
+│  + setGlobalProgress(value, visible)     │
+│  + setMasterController(controller)       │
+└──────────────────────────────────────────┘
+               │
+               │ contains
+               ▼
+┌──────────────────────────────────────────┐
+│        DashboardPanel                    │  ← Dylan
+│  ────────────────────────────────────    │
+│  - slavesTable: JTable                   │
+│  - masterController: MasterController    │
+│  ────────────────────────────────────    │
+│  + onSlaveConnected(slaveInfo)           │
+│  + onSlaveDisconnected(ipAddress)        │
+│  + refreshSlavesList()                   │
+└──────────────────────────────────────────┘
+               │
+               │ uses
+               ▼
+┌──────────────────────────────────────────┐
+│    «interface» MasterController          │  ← Jonathan à implémenter
+│  ────────────────────────────────────    │
+│  + getConnectedSlaves(): List<SlaveInfo> │
+│  + refreshSlaves(): void                 │
+│  + distributeFile(file: File): void      │
+│  + reconstructFile(fileName: String)     │
+└──────────────────────────────────────────┘
+               │
+               │ manages
+               ▼
+┌──────────────────────────────────────────┐
+│           SlaveInfo                      │  ← Giovan à adapter
+│  ────────────────────────────────────    │
+│  - ipAddress: String                     │
+│  - port: int                             │
+│  - capacity: long                        │
+│  - usedSpace: long                       │
+│  - active: boolean                       │
+│  ────────────────────────────────────    │
+│  + updateHeartbeat(): void               │
+└──────────────────────────────────────────┘
+
+
+════════════════════════════════════════════════════════════════════════════════
+                          CHECKLIST D'INTÉGRATION
+════════════════════════════════════════════════════════════════════════════════
+
+DYLAN (Interface) ✅
+├── ✅ DistributedStorageUI.java
+├── ✅ DashboardPanel.java
+├── ✅ FileManagerPanel.java
+├── ✅ TransferPanel.java
+├── ✅ SettingsPanel.java
+└── ✅ Documentation complète
+
+JONATHAN (Master) ⏳
+├── ⏳ Implémenter MasterController interface
+├── ⏳ Créer ServerSocket pour accepter Slaves
+├── ⏳ Algorithme de sharding (diviser fichiers)
+├── ⏳ Table d'indexation (Map: Fichier → Fragments)
+├── ⏳ Logique de reconstruction
+├── ⏳ Appeler les callbacks UI:
+│   ├── ui.getDashboardPanel().onSlaveConnected()
+│   ├── ui.getTransferPanel().updateTransferProgress()
+│   └── ui.getFileManagerPanel().refreshFileList()
+└── ⏳ Gérer les heartbeats des Slaves
+
+GIOVAN (Slaves) ⏳
+├── ⏳ Créer SlaveServer avec ServerSocket
+├── ⏳ Envoyer heartbeats réguliers au Master
+├── ⏳ Réception de fragments (FTP/Socket)
+├── ⏳ Stockage dans ./storage/
+├── ⏳ Envoi de fragments sur demande
+└── ⏳ Gestion de l'espace disque
+
+INTÉGRATION FINALE ⏳
+├── ⏳ Tester upload/download avec vrais fichiers
+├── ⏳ Vérifier la cohérence des données
+├── ⏳ Tester avec plusieurs Slaves
+├── ⏳ Gérer les cas d'erreur
+└── ⏳ Performance testing
+
+
+════════════════════════════════════════════════════════════════════════════════
+                           EXEMPLE D'UTILISATION
+════════════════════════════════════════════════════════════════════════════════
+
+# Étape 1: Démarrer le Master (Jonathan + Dylan)
+$ java com.distributedstorage.DistributedStorageMain
+→ Interface s'ouvre
+→ Master écoute sur port 8080
+
+# Étape 2: Démarrer les Slaves (Giovan)
+$ java SlaveServer --master-ip 192.168.1.1 --port 8080
+→ Slave se connecte au Master
+→ Envoie heartbeat avec capacité
+→ Apparaît dans le Dashboard
+
+# Étape 3: Upload d'un fichier (Utilisateur)
+→ Cliquer sur "Envoyer un fichier"
+→ Sélectionner fichier.txt (100 MB)
+→ Master divise en 4 fragments (25 MB chacun)
+→ Distribue sur 4 Slaves
+→ Progression visible en temps réel
+→ Fichier apparaît dans la table
+
+# Étape 4: Download d'un fichier (Utilisateur)
+→ Sélectionner fichier.txt dans la table
+→ Cliquer sur "Récupérer"
+→ Master récupère les 4 fragments
+→ Reconstruit le fichier original
+→ Sauvegarde localement
+
+════════════════════════════════════════════════════════════════════════════════
+
+Bonne chance pour l'intégration! 🚀
